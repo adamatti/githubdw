@@ -74,7 +74,7 @@ accepts a global `--db <path>` to use a different file.
 ```bash
 githubdw sync repo <owner/name> [--days N] [--skip-diffs] [--pull-requests-only | --issues-only]
 githubdw sync user <login>      [--days N] [--skip-diffs]
-githubdw sync all [--history-from YYYY-MM-DD] [--reconcile] [--skip-diffs] [--json]
+githubdw sync all [--history-from YYYY-MM-DD] [--reconcile] [--skip-diffs] [--jobs N] [--json]
                              # one shared collection tick over every monitored source
 githubdw sync watch          # print one snapshot of any sync in progress, then exit
 ```
@@ -191,6 +191,11 @@ collectors on one warehouse never repeat each other's work:
   or 90 days for a new user, one created month at a time. Months already
   covered are skipped, so an interrupted backfill resumes.
 
+Repository pull request listings run in parallel when several monitored repositories
+need a refresh. `--jobs` sets the maximum number of concurrent listings (1–16,
+default 4). Workers share the GitHub budget. User searches stay paced, and the
+collector applies repository results and updates checkpoints in order.
+
 A pull request that keeps failing to land is queued and retried each tick,
 then parked after 5 attempts and retried daily, so it never holds back the
 shared cursor. Detect and backfill each take their own lease in
@@ -204,6 +209,10 @@ once a day.
 unimplemented source type or a disabled row is named, never dropped in
 silence. Monitored **orgs** are one such source: `sync all` currently names
 and skips them rather than syncing their repositories.
+
+Per-PR detail hydration also runs concurrently, four PRs at a time by default.
+Set `GITHUBDW_PR_HYDRATION_JOBS` to 1–16 to tune it (`1` disables this
+parallelism). This applies to repository and user syncs.
 
 ### Re-fetching specific items
 
@@ -344,8 +353,9 @@ GH_HOST=github.example.com githubdw sync repo owner/name
 ```
 
 Set `GITHUBDW_LOG_GH_CALLS=1` to log GitHub CLI request operations, attempts,
-durations, response sizes, and failures to stderr. GraphQL query text is
-included; query variables are omitted.
+durations, response sizes, and failures to stderr. Set
+`GITHUBDW_LOG_GH_QUERIES=1` to include GraphQL query text in those logs. Query
+variables are omitted.
 
 ## Configuration
 

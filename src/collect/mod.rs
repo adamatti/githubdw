@@ -162,6 +162,8 @@ pub struct TickPolicy {
     pub git_recovery: Option<GitRecoveryConfig>,
     /// Also detect changes in monitored repositories.
     pub repositories: bool,
+    /// Maximum concurrent pull request listings for monitored repositories.
+    pub repository_jobs: usize,
     /// Run the wide reconcile now, whatever its last run.
     pub force_reconcile: bool,
 }
@@ -201,6 +203,7 @@ impl Default for TickPolicy {
             diff_fill_per_tick: DEFAULT_DIFF_FILL_PER_TICK,
             git_recovery: None,
             repositories: true,
+            repository_jobs: 1,
             force_reconcile: false,
         }
     }
@@ -1251,24 +1254,55 @@ fn repositories(
             came_back.join(", ")
         ));
     }
+    let moved = |head: &Option<String>, cursor: &Option<String>| match (head, cursor) {
+        (Some(head), Some(cursor)) => parse_time(head)
+            .zip(parse_time(cursor))
+            .is_none_or(|(h, c)| h > c),
+        (Some(_), None) => true,
+        (None, _) => false,
+    };
+    let mut listings = Vec::new();
+    let mut repos_to_process = Vec::new();
     for (repo, (pr_head, issue_head)) in heads {
         let pr_cursor = sync_state::last_updated_cursor(conn, "repo", &repo)?;
         let issue_cursor = sync_state::last_updated_cursor(conn, "repo_issues", &repo)?;
-        let moved = |head: &Option<String>, cursor: &Option<String>| match (head, cursor) {
-            (Some(head), Some(cursor)) => parse_time(head)
-                .zip(parse_time(cursor))
-                .is_none_or(|(h, c)| h > c),
-            (Some(_), None) => true,
-            (None, _) => false,
-        };
-        let mut complete = true;
-        if moved(&pr_head, &pr_cursor) {
+        let list = moved(&pr_head, &pr_cursor);
+        if list {
             let stop = pr_cursor
                 .as_deref()
                 .and_then(parse_time)
                 .map(|c| c - policy.overlap)
                 .unwrap_or(now - Duration::days(DEFAULT_HISTORY_DAYS));
-            match list_repository(syncer, &repo, stop, renew)? {
+            listings.push((repo.clone(), stop));
+        }
+        let issues_moved = moved(&issue_head, &issue_cursor);
+        repos_to_process.push((repo, list, issues_moved, issue_cursor));
+    }
+    let jobs = policy.repository_jobs.clamp(1, 16);
+    let mut workers = (jobs > 1 && listings.len() > 1)
+        .then(|| {
+            (0..jobs.min(listings.len()))
+                .map(|_| syncer.client_mut().parallel_worker())
+                .collect::<Option<Vec<_>>>()
+        })
+        .flatten();
+    let mut parallel = if let Some(workers) = &mut workers {
+        parallel_repository_listings(workers, &listings, renew)?.into_iter()
+    } else {
+        Vec::new().into_iter()
+    };
+    let mut listings = listings.into_iter();
+    for (repo, list, issues_moved, issue_cursor) in repos_to_process {
+        let mut complete = true;
+        if list {
+            let (_, stop) = listings
+                .next()
+                .expect("listing scheduled for this repository");
+            let listing = match parallel.next() {
+                Some(result) => result?,
+                None => list_repository(syncer.client_mut(), &repo, stop, renew)?,
+            };
+            match listing {
                 Ok((items, newest)) => {
                     found.extend(items);
                     sync_state::advance_cursor(conn, "repo", &repo, newest.as_deref())?;
@@ -1279,7 +1313,7 @@ fn repositories(
                 }
             }
         }
-        if moved(&issue_head, &issue_cursor) {
+        if issues_moved {
             let (owner, name) = repo.split_once('/').unwrap_or_default();
             let entity_key = format!("repo:{repo}");
             let mut summary = SyncSummary::default();
@@ -1322,16 +1356,72 @@ fn repositories(
     Ok(())
 }
 
+type RepositoryListing = Result<std::result::Result<(Vec<detect::Found>, Option<String>), String>>;
+
+fn parallel_repository_listings(
+    workers: &mut [GhClient],
+    listings: &[(String, DateTime<Utc>)],
+    renew: &mut dyn FnMut() -> Result<()>,
+) -> Result<Vec<RepositoryListing>> {
+    use std::sync::mpsc::{self, RecvTimeoutError};
+
+    let jobs = workers.len();
+    let abort = &AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        let (send, receive) = mpsc::channel();
+        for (index, client) in workers.iter_mut().enumerate() {
+            let send = send.clone();
+            scope.spawn(move || {
+                for (position, (repo, stop)) in
+                    listings.iter().enumerate().skip(index).step_by(jobs)
+                {
+                    let mut check = || {
+                        if abort.load(Ordering::Relaxed) {
+                            Err(Error::Cancelled)
+                        } else {
+                            Ok(())
+                        }
+                    };
+                    let result =
+                        check().and_then(|()| list_repository(client, repo, *stop, &mut check));
+                    let fatal = result.is_err();
+                    if send.send((position, result)).is_err() || fatal {
+                        break;
+                    }
+                }
+            });
+        }
+        drop(send);
+        let mut results = BTreeMap::new();
+        loop {
+            match receive.recv_timeout(std::time::Duration::from_secs(30)) {
+                Ok((position, result)) => {
+                    results.insert(position, result);
+                }
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => break,
+            }
+            if let Err(error) = renew() {
+                abort.store(true, Ordering::Relaxed);
+                return Err(error);
+            }
+        }
+        // A worker stops its own sequence on a lane error. The caller
+        // consumes results in order and stops at the first such error.
+        Ok(results.into_values().collect())
+    })
+}
+
 /// Light listing of a repository's pull requests, newest update first, down
 /// to `stop`. Returns the items and the newest `updatedAt` seen, or why the
 /// listing could not finish.
 #[allow(clippy::type_complexity)]
 fn list_repository(
-    syncer: &mut Syncer<'_>,
+    client: &mut GhClient,
     repo: &str,
     stop: DateTime<Utc>,
     renew: &mut dyn FnMut() -> Result<()>,
-) -> Result<std::result::Result<(Vec<detect::Found>, Option<String>), String>> {
+) -> RepositoryListing {
     let (owner, name) = repo.split_once('/').unwrap_or_default();
     let mut cursor: Option<String> = None;
     let mut items = Vec::new();
@@ -1341,7 +1431,7 @@ fn list_repository(
         if let Some(after) = cursor.as_deref() {
             variables.push(("cursor", after));
         }
-        let data = match syncer.client_mut().graphql(REPO_LISTING, &variables) {
+        let data = match client.graphql(REPO_LISTING, &variables) {
             Ok(data) => data,
             Err(error) if error.is_run_fatal() => return Err(error),
             Err(error) => return Ok(Err(error.to_string())),

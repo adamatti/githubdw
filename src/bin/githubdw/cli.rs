@@ -331,6 +331,9 @@ pub enum SyncCommand {
         /// Skip per-file patch text (fast mode)
         #[arg(long)]
         skip_diffs: bool,
+        /// Maximum concurrent repository listings
+        #[arg(long, default_value_t = 4, value_parser = clap::value_parser!(u32).range(1..=16))]
+        jobs: u32,
         /// Print the tick report as JSON
         #[arg(long)]
         json: bool,

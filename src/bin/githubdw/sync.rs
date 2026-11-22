@@ -170,6 +170,7 @@ pub fn run(
             return Ok(exit_for(!summary.failed.is_empty()));
         }
         SyncCommand::All {
+            jobs,
             history_from,
             reconcile,
             skip_diffs,
@@ -186,6 +187,7 @@ pub fn run(
             }
             let policy = TickPolicy {
                 program: "githubdw sync all".into(),
+                repository_jobs: jobs as usize,
                 history_from,
                 force_reconcile: reconcile,
                 skip_diffs,

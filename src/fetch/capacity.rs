@@ -111,6 +111,11 @@ impl Readings {
         window.values().copied().collect()
     }
 
+    /// Force a new budget probe after a request with no usable reading.
+    pub(crate) fn mark_stale(&mut self, resource: &str) {
+        self.last_seen.remove(resource);
+    }
+
     /// Whether the newest reading of `resource` is younger than `max_age`.
     pub(crate) fn fresh(&self, resource: &str, max_age: Duration) -> bool {
         self.last_seen
