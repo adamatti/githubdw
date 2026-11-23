@@ -562,6 +562,7 @@ impl Syncer<'_> {
             deletions,
         };
         repository::upsert_pull_request_preserving(conn, &row, repository::CounterSource::Detail)?;
+        repository::set_pull_request_merge_queue(conn, pr_key, &pull_request.merge_queue)?;
         crate::collection::mark_detail_fetched(conn, pr_key, pull_request, patches.is_some())?;
 
         for review in &pull_request.reviews {
