@@ -109,6 +109,13 @@ impl World {
 
     fn search(&mut self, q: &str, after: usize) -> Value {
         self.searches.push(q.to_string());
+        if q.split_whitespace()
+            .any(|token| token.starts_with("review-requested:"))
+        {
+            return json!({"data": {"rateLimit": rate(1), "search": {
+                "issueCount": 0, "pageInfo": {"hasNextPage": false}, "nodes": []
+            }}});
+        }
         let mut authors = HashSet::new();
         let mut reviewers = HashSet::new();
         let mut range: Option<(String, i64, i64)> = None;
@@ -545,7 +552,7 @@ fn a_quiet_tick_spends_only_the_light_searches() {
     assert_eq!(quiet.queued, 0, "equal updatedAt and complete: skipped");
     assert_eq!(fake.with(|w| w.by_id), 0, "no full fetch");
     assert_eq!(quiet.points.fetch, 0);
-    assert_eq!(quiet.points.detect, 2, "one light search per role");
+    assert_eq!(quiet.points.detect, 3, "one light search per role");
     assert_eq!(quiet.points.total(), 2, "{}", quiet.cost_line());
 }
 

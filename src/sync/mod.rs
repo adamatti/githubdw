@@ -80,6 +80,12 @@ const INITIAL_WINDOW_DAYS: i64 = 90;
 /// collections as repository nodes, so the same conservative page applies.
 const SEARCH_PAGE_SIZE: u32 = 25;
 
+/// Default and maximum concurrent pull-request hydration workers.
+pub const DEFAULT_PR_HYDRATION_JOBS: usize = 4;
+pub const MAX_PR_HYDRATION_JOBS: usize = 16;
+/// Environment variable controlling concurrent per-PR hydration.
+pub const PR_HYDRATION_JOBS_ENV: &str = "GITHUBDW_PR_HYDRATION_JOBS";
+
 /// How far a created-date window may be bisected before giving up on the
 /// 1,000-result cap. A month halved eight times is under four hours, well past
 /// the point where a further split can help.
@@ -102,6 +108,8 @@ pub struct Syncer<'a> {
     /// Whether patch text fetched by this run is stored. Set by the caller
     /// in [`Syncer::new`]; `SyncOptions::skip_diffs` lowers it to `Never`.
     retention: crate::retention::DiffRetention,
+    /// Maximum PRs whose nested API connections are hydrated concurrently.
+    pr_hydration_jobs: usize,
 }
 
 pub(crate) fn search_timestamp(seconds: i64) -> Result<String> {
@@ -134,6 +142,11 @@ impl<'a> Syncer<'a> {
             item_budget: None,
             git_recovery: None,
             retention,
+            pr_hydration_jobs: std::env::var(PR_HYDRATION_JOBS_ENV)
+                .ok()
+                .and_then(|value| value.parse::<usize>().ok())
+                .map(|jobs| jobs.clamp(1, MAX_PR_HYDRATION_JOBS))
+                .unwrap_or(DEFAULT_PR_HYDRATION_JOBS),
         }
     }
 
@@ -150,6 +163,12 @@ impl<'a> Syncer<'a> {
     /// Complete capped or contradictory pull-request file listings from git.
     pub fn with_git_recovery(mut self, config: GitRecoveryConfig) -> Self {
         self.git_recovery = Some(config);
+        self
+    }
+
+    /// Limit concurrent per-pull-request API hydration (1–16).
+    pub fn with_pr_hydration_jobs(mut self, jobs: usize) -> Self {
+        self.pr_hydration_jobs = jobs.clamp(1, MAX_PR_HYDRATION_JOBS);
         self
     }
 

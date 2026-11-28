@@ -11,9 +11,9 @@ pub mod user_search;
 
 use std::io::Read;
 use std::process::{Command, Stdio};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::mpsc;
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -27,12 +27,55 @@ use rate_limit::RateLimitTracker;
 pub trait GhTransport: Send + Sync {
     /// Run `gh` with the given arguments and return stdout on success.
     fn run(&self, arguments: &[String]) -> Result<String>;
+
+    /// Whether separate clients may share this transport for parallel work.
+    fn supports_parallel_requests(&self) -> bool {
+        false
+    }
 }
 
 /// Default wall-clock limit for one `gh` invocation.
 const GH_TIMEOUT: Duration = Duration::from_secs(120);
 /// Environment variable overriding the 120-second `gh` deadline, in whole seconds.
 pub const GH_DEADLINE_ENV: &str = "GITHUBDW_GH_DEADLINE_SECS";
+/// Set to a non-empty value to log each `gh` request's operation and timing.
+pub const GH_CALL_LOG_ENV: &str = "GITHUBDW_LOG_GH_CALLS";
+/// Set to a non-empty value to include GraphQL query text in request logs.
+pub const GH_QUERY_LOG_ENV: &str = "GITHUBDW_LOG_GH_QUERIES";
+
+fn gh_call_logging_enabled() -> bool {
+    std::env::var_os(GH_CALL_LOG_ENV).is_some_and(|value| !value.is_empty())
+}
+
+fn gh_query_logging_enabled() -> bool {
+    std::env::var_os(GH_QUERY_LOG_ENV).is_some_and(|value| !value.is_empty())
+}
+
+/// A safe operation label: never include GraphQL query text or variables.
+fn gh_operation(arguments: &[String]) -> String {
+    match arguments.get(1).map(String::as_str) {
+        Some("graphql") => "gh api graphql".into(),
+        Some("api") => format!(
+            "gh api {}",
+            arguments
+                .get(2)
+                .and_then(|path| path.split('?').next())
+                .unwrap_or_default()
+        ),
+        Some(command) => format!("gh {command}"),
+        None => "gh".into(),
+    }
+}
+
+fn graphql_query(arguments: &[String]) -> Option<&str> {
+    arguments.windows(2).find_map(|pair| {
+        if pair[0] == "-f" {
+            pair[1].strip_prefix("query=")
+        } else {
+            None
+        }
+    })
+}
 
 /// Real transport: shells out to the `gh` binary on PATH.
 pub struct GhCommandLine {
@@ -112,6 +155,10 @@ pub(crate) fn interpret_gh_output(
 }
 
 impl GhTransport for GhCommandLine {
+    fn supports_parallel_requests(&self) -> bool {
+        true
+    }
+
     fn run(&self, arguments: &[String]) -> Result<String> {
         let mut child = Command::new(&self.program)
             .args(arguments)
@@ -233,19 +280,19 @@ const SEARCH_MIN_INTERVAL: Duration = Duration::from_millis(2100);
 
 /// Client for the GitHub API via the `gh` CLI.
 pub struct GhClient {
-    transport: Box<dyn GhTransport>,
-    rate_limit: RateLimitTracker,
+    transport: Arc<dyn GhTransport>,
+    rate_limit: Arc<Mutex<RateLimitTracker>>,
     /// Optional pacing delay between requests (bulk-sync politeness).
     inter_request_delay: Option<Duration>,
     /// When false (tests), never actually sleep.
     sleeping_enabled: bool,
     /// When the last search call was issued, for search-specific pacing.
-    last_search_at: Option<Instant>,
+    last_search_at: Arc<Mutex<Option<Instant>>>,
     /// Requests (attempts, retries included) this client may still issue
     /// before refusing locally with [`Error::QuotaReserve`]. `None` = no cap.
     request_allowance: Option<u64>,
     /// Requests (attempts, retries included) issued over the transport.
-    requests_issued: u64,
+    requests_issued: Arc<AtomicU64>,
     /// When set, every call reads the provider's `x-ratelimit-*` response
     /// headers and refuses locally before spending into the reserve.
     quota_guard: Option<QuotaGuard>,
@@ -255,15 +302,42 @@ pub struct GhClient {
     /// returns [`Error::RateLimited`] with the wake time instead.
     defer_waits_over: Option<Duration>,
     /// Response bytes received (stdout length), for cost measurement.
-    bytes_received: u64,
+    bytes_received: Arc<AtomicU64>,
     /// Share of each hourly budget this client may use ([`capacity`]).
     max_rate_use: Option<f64>,
     /// GitHub's own budget readings, for the cap.
-    readings: Readings,
+    capacity_state: Arc<Mutex<ParallelCapacity>>,
+    shared_worker: bool,
     /// Sum of `rateLimit.cost` over every GraphQL response that reported it.
-    graphql_points: i64,
+    graphql_points: Arc<AtomicI64>,
     /// REST calls issued (every attempt), against the separate core budget.
-    rest_requests: u64,
+    rest_requests: Arc<AtomicU64>,
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+#[derive(Default)]
+struct ParallelCapacity {
+    readings: Readings,
+    pending: std::collections::BTreeMap<&'static str, i64>,
+}
+
+struct CapacityReservation {
+    state: Arc<Mutex<ParallelCapacity>>,
+    resource: &'static str,
+    estimate: i64,
+}
+
+impl Drop for CapacityReservation {
+    fn drop(&mut self) {
+        if let Some(pending) = lock(&self.state).pending.get_mut(self.resource) {
+            *pending -= self.estimate;
+        }
+    }
 }
 
 /// Rate-limit state observed from data responses (never from the separate
@@ -360,34 +434,64 @@ impl GhClient {
     /// Create a client over a custom transport (fixtures in tests).
     pub fn with_transport(transport: Box<dyn GhTransport>) -> Self {
         Self {
-            transport,
-            rate_limit: RateLimitTracker::new(),
+            transport: Arc::from(transport),
+            rate_limit: Arc::new(Mutex::new(RateLimitTracker::new())),
             inter_request_delay: None,
             sleeping_enabled: true,
-            last_search_at: None,
+            last_search_at: Arc::default(),
             request_allowance: None,
-            requests_issued: 0,
+            requests_issued: Arc::default(),
             quota_guard: None,
             cancel: None,
             defer_waits_over: None,
-            bytes_received: 0,
+            bytes_received: Arc::default(),
             max_rate_use: None,
-            readings: Readings::default(),
-            graphql_points: 0,
-            rest_requests: 0,
+            capacity_state: Arc::default(),
+            shared_worker: false,
+            graphql_points: Arc::default(),
+            rest_requests: Arc::default(),
         }
+    }
+
+    /// Make a worker with the same budget, transport, and accounting as its parent.
+    /// Explicit request allowances and quota reserves still use the sequential path.
+    pub(crate) fn parallel_worker(&self) -> Option<Self> {
+        if !self.transport.supports_parallel_requests()
+            || self.request_allowance.is_some()
+            || self.quota_guard.is_some()
+        {
+            return None;
+        }
+        Some(Self {
+            transport: Arc::clone(&self.transport),
+            rate_limit: Arc::clone(&self.rate_limit),
+            inter_request_delay: self.inter_request_delay,
+            sleeping_enabled: self.sleeping_enabled,
+            last_search_at: Arc::clone(&self.last_search_at),
+            request_allowance: None,
+            requests_issued: Arc::clone(&self.requests_issued),
+            quota_guard: None,
+            cancel: self.cancel.clone(),
+            defer_waits_over: self.defer_waits_over,
+            bytes_received: Arc::clone(&self.bytes_received),
+            max_rate_use: self.max_rate_use,
+            capacity_state: Arc::clone(&self.capacity_state),
+            shared_worker: true,
+            graphql_points: Arc::clone(&self.graphql_points),
+            rest_requests: Arc::clone(&self.rest_requests),
+        })
     }
 
     /// GraphQL points this client has spent, summed from the `rateLimit.cost`
     /// each response reported. A query that selects no `rateLimit` block is
     /// not counted, so every query githubdw issues selects one.
     pub fn graphql_points_spent(&self) -> i64 {
-        self.graphql_points
+        self.graphql_points.load(Ordering::Relaxed)
     }
 
     /// REST calls issued so far (every attempt), against the core budget.
     pub fn rest_requests_issued(&self) -> u64 {
-        self.rest_requests
+        self.rest_requests.load(Ordering::Relaxed)
     }
 
     /// The share of `resource`'s hourly budget already used, judged from the
@@ -395,11 +499,15 @@ impl GhClient {
     /// `rate_limit` endpoint first when no reading is recent. `None` when
     /// GitHub gave no usable reading.
     pub fn used_share(&mut self, resource: &str) -> Option<f64> {
-        if !self.readings.fresh(resource, LIVE_READING_MAX_AGE) {
+        if !lock(&self.capacity_state)
+            .readings
+            .fresh(resource, LIVE_READING_MAX_AGE)
+        {
             self.read_rate_limit();
         }
         let now = chrono::Utc::now().timestamp();
-        self.readings
+        lock(&self.capacity_state)
+            .readings
             .live(resource, now)
             .iter()
             .filter(|b| b.limit > 0)
@@ -437,7 +545,7 @@ impl GhClient {
 
     /// Response bytes received over the transport so far.
     pub fn bytes_received(&self) -> u64 {
-        self.bytes_received
+        self.bytes_received.load(Ordering::Relaxed)
     }
 
     fn cancelled(&self) -> bool {
@@ -527,7 +635,7 @@ impl GhClient {
 
     /// Requests issued over the transport so far (every attempt).
     pub fn requests_issued(&self) -> u64 {
-        self.requests_issued
+        self.requests_issued.load(Ordering::Relaxed)
     }
 
     /// Disable real sleeping (test fixtures).
@@ -544,10 +652,27 @@ impl GhClient {
 
     /// Verify `gh` is installed and authenticated. Call once at startup.
     pub fn preflight(&self) -> Result<()> {
+        let started = Instant::now();
+        if gh_call_logging_enabled() {
+            eprintln!("githubdw: GH request start: gh auth status");
+        }
         self.transport
             .run(&["auth".into(), "status".into()])
-            .map(|_| ())
+            .map(|_| {
+                if gh_call_logging_enabled() {
+                    eprintln!(
+                        "githubdw: GH request complete: gh auth status ({:.3}s)",
+                        started.elapsed().as_secs_f64()
+                    );
+                }
+            })
             .map_err(|error| {
+                if gh_call_logging_enabled() {
+                    eprintln!(
+                        "githubdw: GH request failed: gh auth status ({:.3}s): {error}",
+                        started.elapsed().as_secs_f64()
+                    );
+                }
                 Error::GhUnavailable(format!(
                     "`gh auth status` failed — install the GitHub CLI and run `gh auth login` \
                      (set GH_HOST for GitHub Enterprise): {error}"
@@ -616,18 +741,18 @@ impl GhClient {
                         .join("; ")
                 ))
             })?;
-        self.observe_rate_limit(&data);
         Ok((data, errors))
     }
 
     fn pace_search(&mut self) -> Result<()> {
-        if let Some(previous) = self.last_search_at {
+        let mut last = lock(&self.last_search_at);
+        if let Some(previous) = *last {
             let elapsed = previous.elapsed();
             if elapsed < SEARCH_MIN_INTERVAL {
                 self.wait(SEARCH_MIN_INTERVAL - elapsed)?;
             }
         }
-        self.last_search_at = Some(Instant::now());
+        *last = Some(Instant::now());
         Ok(())
     }
 
@@ -655,7 +780,6 @@ impl GhClient {
             .get("data")
             .cloned()
             .ok_or_else(|| Error::GitHubApi("response has no data field".into()))?;
-        self.observe_rate_limit(&data);
         Ok(data)
     }
 
@@ -685,7 +809,12 @@ impl GhClient {
         }
         // Primary rate limit: sleep until reset before issuing the call, or
         // report the wake time when the caller defers long waits.
-        if let Some(wait) = self.rate_limit.wait_needed() {
+        let wait_needed = self
+            .rate_limit
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .wait_needed();
+        if let Some(wait) = wait_needed {
             self.wait_for_rate_limit(
                 "graphql",
                 wait,
@@ -718,9 +847,14 @@ impl GhClient {
             if self.cancelled() {
                 return Err(Error::Cancelled);
             }
-            if !free {
+            let reservation = if free {
+                None
+            } else if self.shared_worker && self.max_rate_use.is_some() {
+                Some(self.reserve_capacity(resource)?)
+            } else {
                 self.respect_capacity(resource)?;
-            }
+                None
+            };
             // A first call against an unobserved bucket is a single probe.
             let mut probe = false;
             if let Some(guard) = &mut self.quota_guard {
@@ -754,17 +888,57 @@ impl GhClient {
                 }
                 self.request_allowance = Some(allowance - 1);
             }
-            self.requests_issued += 1;
+            self.requests_issued.fetch_add(1, Ordering::Relaxed);
             if resource == "core" && !free {
-                self.rest_requests += 1;
+                self.rest_requests.fetch_add(1, Ordering::Relaxed);
             }
-            match self.transport.run(sent) {
-                Ok(stdout) => {
-                    self.bytes_received += stdout.len() as u64;
-                    if self.max_rate_use.is_some()
-                        && let Some((seen, budget)) = capacity::from_headers(&stdout)
+            let started = Instant::now();
+            if gh_call_logging_enabled() {
+                eprintln!(
+                    "githubdw: GH request start: {} (attempt {})",
+                    gh_operation(arguments),
+                    attempt + 1
+                );
+                if gh_query_logging_enabled()
+                    && let Some(query) = graphql_query(arguments)
+                {
+                    eprintln!("githubdw: GraphQL query:\n{query}");
+                }
+            }
+            let response = self.transport.run(sent);
+            let mut observed = false;
+            if let Ok(stdout) = &response {
+                if self.max_rate_use.is_some()
+                    && let Some((seen, budget)) = capacity::from_headers(stdout)
+                {
+                    lock(&self.capacity_state).readings.record(&seen, budget);
+                    observed = seen == resource;
+                }
+                if resource == "graphql" {
+                    let body = split_included(stdout).map_or(stdout.as_str(), |(_, b)| b);
+                    if let Ok(value) = serde_json::from_str::<Value>(body)
+                        && let Some(data) = value.get("data")
                     {
-                        self.readings.record(&seen, budget);
+                        observed |= self.observe_rate_limit(data);
+                    }
+                }
+            }
+            if reservation.is_some() && !observed {
+                lock(&self.capacity_state).readings.mark_stale(resource);
+            }
+            drop(reservation);
+            match response {
+                Ok(stdout) => {
+                    self.bytes_received
+                        .fetch_add(stdout.len() as u64, Ordering::Relaxed);
+                    if gh_call_logging_enabled() {
+                        eprintln!(
+                            "githubdw: GH request complete: {} (attempt {}, {:.3}s, {} bytes)",
+                            gh_operation(arguments),
+                            attempt + 1,
+                            started.elapsed().as_secs_f64(),
+                            stdout.len()
+                        );
                     }
                     let Some(guard) = &mut self.quota_guard else {
                         let body = split_included(&stdout).map_or(stdout.as_str(), |(_, b)| b);
@@ -810,6 +984,14 @@ impl GhClient {
                     self.wait_for_rate_limit(resource, wait, "provider rate limit response")?;
                 }
                 Err(error) => {
+                    if gh_call_logging_enabled() {
+                        eprintln!(
+                            "githubdw: GH request failed: {} (attempt {}, {:.3}s): {error}",
+                            gh_operation(arguments),
+                            attempt + 1,
+                            started.elapsed().as_secs_f64()
+                        );
+                    }
                     attempt += 1;
                     if probe || attempt >= RETRY_ATTEMPTS || !is_retryable(&error) {
                         return Err(error);
@@ -840,10 +1022,12 @@ impl GhClient {
     fn rate_limit_reset_wait(&self, resource: &str) -> Option<Duration> {
         let now = chrono::Utc::now().timestamp();
         let seen = match resource {
-            "graphql" => self
-                .rate_limit
-                .remaining()
-                .zip(self.rate_limit.reset_at().map(|t| t.timestamp())),
+            "graphql" => {
+                let tracker = lock(&self.rate_limit);
+                tracker
+                    .remaining()
+                    .zip(tracker.reset_at().map(|t| t.timestamp()))
+            }
             _ => None,
         }
         .or_else(|| {
@@ -862,12 +1046,84 @@ impl GhClient {
             .map(Duration::from_secs)
     }
 
-    fn observe_rate_limit(&mut self, data: &Value) {
-        if let Some(block) = data.get("rateLimit") {
-            self.graphql_points += block.get("cost").and_then(Value::as_i64).unwrap_or(0);
-            self.rate_limit.observe(block);
-            if let Some(budget) = capacity::from_graphql_block(block) {
-                self.readings.record("graphql", budget);
+    fn observe_rate_limit(&mut self, data: &Value) -> bool {
+        let Some(block) = data.get("rateLimit") else {
+            return false;
+        };
+        self.graphql_points.fetch_add(
+            block.get("cost").and_then(Value::as_i64).unwrap_or(0),
+            Ordering::Relaxed,
+        );
+        lock(&self.rate_limit).observe(block);
+        let Some(budget) = capacity::from_graphql_block(block) else {
+            return false;
+        };
+        lock(&self.capacity_state)
+            .readings
+            .record("graphql", budget);
+        true
+    }
+
+    fn reserve_capacity(&mut self, resource: &'static str) -> Result<CapacityReservation> {
+        let max_use = self
+            .max_rate_use
+            .expect("workers with a cap reserve capacity");
+        loop {
+            if self.cancelled() {
+                return Err(Error::Cancelled);
+            }
+            if !lock(&self.capacity_state)
+                .readings
+                .fresh(resource, LIVE_READING_MAX_AGE)
+            {
+                self.read_rate_limit();
+            }
+            // Use the highest observed GraphQL query cost as a floor for the
+            // next estimate. REST read attempts cost one request.
+            let estimate = if resource == "graphql" {
+                lock(&self.rate_limit).last_cost().unwrap_or(1).max(1)
+            } else {
+                1
+            };
+            let now = chrono::Utc::now().timestamp();
+            let (pending, tightest) = {
+                let mut state = lock(&self.capacity_state);
+                let pending = state.pending.get(resource).copied().unwrap_or(0);
+                let tightest = state
+                    .readings
+                    .live(resource, now)
+                    .into_iter()
+                    .filter(|budget| budget.limit > 0)
+                    .min_by(|a, b| {
+                        let headroom =
+                            |b: &capacity::Budget| max_use * b.limit as f64 - b.used as f64;
+                        headroom(a).total_cmp(&headroom(b))
+                    });
+                let fresh = state.readings.fresh(resource, LIVE_READING_MAX_AGE);
+                let allowed = (fresh || pending == 0)
+                    && tightest.map_or(pending == 0, |budget| {
+                        (budget.used + pending + estimate) as f64 <= max_use * budget.limit as f64
+                    });
+                if allowed {
+                    *state.pending.entry(resource).or_default() += estimate;
+                    return Ok(CapacityReservation {
+                        state: Arc::clone(&self.capacity_state),
+                        resource,
+                        estimate,
+                    });
+                }
+                (pending, tightest)
+            };
+            if pending > 0 {
+                self.wait(Duration::from_millis(100))?;
+            } else if let Some(budget) = tightest {
+                let wait = Duration::from_secs((budget.reset - now).max(1) as u64);
+                self.wait_for_rate_limit(
+                    resource,
+                    wait.min(MAX_RATE_LIMIT_WAIT) + jitter(),
+                    "estimated request cost would exceed the shared budget cap",
+                )?;
+                self.read_rate_limit();
             }
         }
     }
@@ -879,13 +1135,15 @@ impl GhClient {
         let Some(max_use) = self.max_rate_use else {
             return Ok(());
         };
-        let mut probe = !self.readings.fresh(resource, LIVE_READING_MAX_AGE);
+        let mut probe = !lock(&self.capacity_state)
+            .readings
+            .fresh(resource, LIVE_READING_MAX_AGE);
         loop {
             if probe {
                 self.read_rate_limit();
             }
             let now = chrono::Utc::now().timestamp();
-            let live = self.readings.live(resource, now);
+            let live = lock(&self.capacity_state).readings.live(resource, now);
             let Some((worst, wait)) = capacity::wait_needed(&live, max_use, now) else {
                 return Ok(());
             };
@@ -928,7 +1186,7 @@ impl GhClient {
             Ok(body) => {
                 for resource in ["core", "graphql"] {
                     if let Some(budget) = capacity::from_rate_limit_endpoint(&body, resource) {
-                        self.readings.record(resource, budget);
+                        lock(&self.capacity_state).readings.record(resource, budget);
                     }
                 }
             }
